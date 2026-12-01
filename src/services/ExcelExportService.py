@@ -204,6 +204,31 @@ class ExcelExportService:
         return outputBuffer.getvalue()
 
     @staticmethod
+    def filterHistoricalDiscrepancies(comparisonDf: pd.DataFrame) -> pd.DataFrame:
+        if comparisonDf.empty:
+            return comparisonDf.copy()
+
+        # devCt: filtrar tiendas con discrepancia real (col g) y camaras activas mayores a cero (col d)
+        hasDiscrepancy = comparisonDf["discrepancias"].astype(str).str.startswith("Discrepancia")
+        hasActiveCameras = pd.to_numeric(comparisonDf["total de camaras activas"], errors="coerce").fillna(0) > 0
+        return comparisonDf[hasDiscrepancy & hasActiveCameras].copy()
+
+    @staticmethod
+    def createHistoricalSummaryExcel(discrepancySummaryDf: pd.DataFrame) -> bytes:
+        outputBuffer = io.BytesIO()
+
+        with pd.ExcelWriter(outputBuffer, engine="openpyxl") as writer:
+            discrepancySummaryDf.to_excel(writer, sheet_name="Comparativo Canales", index=False)
+            worksheet = writer.sheets["Comparativo Canales"]
+            ExcelExportService.styleWorksheet(worksheet, "0D5C75")
+            # devCt: ocultar columna c (total de puertos) despues del autoajuste de estilos
+            worksheet.column_dimensions["C"].hidden = True
+            worksheet.auto_filter.ref = worksheet.dimensions
+
+        outputBuffer.seek(0)
+        return outputBuffer.getvalue()
+
+    @staticmethod
     def createDailyAlertsExcel(cameraDf: pd.DataFrame, summaryDf: pd.DataFrame, comparisonDf: pd.DataFrame) -> bytes:
         outputBuffer = io.BytesIO()
         legendDf = ExcelExportService.getDailyLegendDataFrame()

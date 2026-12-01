@@ -14,7 +14,7 @@ from src.services.DailyAlertService import DailyAlertService
 from src.services.ExcelExportService import ExcelExportService
 from src.utils.mailUtils import sendMailOffice365
 
-def buildHtmlSummary(monthlyDf, cameraDf, summaryDf, runTimestamp: str) -> str:
+def buildHtmlSummary(monthlyDf, cameraDf, summaryDf, discrepancySummaryDf, runTimestamp: str) -> str:
     totalCameras = len(monthlyDf)
     camerasWithGaps = len(monthlyDf[(monthlyDf["dias sin grabacion acumulado"] > 0) | (monthlyDf["estado actual"] != "GRABANDO")])
     totalDailyCameraAlerts = len(cameraDf)
@@ -32,6 +32,23 @@ def buildHtmlSummary(monthlyDf, cameraDf, summaryDf, runTimestamp: str) -> str:
             <td style="padding: 7px; border: 1px solid #ddd; color: #c00000; font-weight: bold;">{row['tiempo sin grabacion']}</td>
             <td style="padding: 7px; border: 1px solid #ddd;">{row['estado actual']}</td>
             <td style="padding: 7px; border: 1px solid #ddd; font-size: 11px; color: #555;">{row['detalle']}</td>
+        </tr>
+        """
+
+    # construir tabla depurada de tiendas con discrepancias (sin columna c: total de puertos)
+    discrepancyRowsHtml = ""
+    if discrepancySummaryDf.empty:
+        discrepancyRowsHtml = '<tr><td colspan="6" style="padding: 10px; border: 1px solid #ddd; text-align: center; color: #555;">No se registran tiendas con discrepancias y camaras activas mayores a 0.</td></tr>'
+    else:
+        for _, row in discrepancySummaryDf.iterrows():
+            discrepancyRowsHtml += f"""
+        <tr>
+            <td style="padding: 7px; border: 1px solid #ddd;">{row['ceco']}</td>
+            <td style="padding: 7px; border: 1px solid #ddd;">{row['tienda']}</td>
+            <td style="padding: 7px; border: 1px solid #ddd; text-align: center;">{row['total de camaras activas']}</td>
+            <td style="padding: 7px; border: 1px solid #ddd; text-align: center;">{row['total de camaras inactivas']}</td>
+            <td style="padding: 7px; border: 1px solid #ddd; text-align: center;">{row['total de camaras segun el listado']}</td>
+            <td style="padding: 7px; border: 1px solid #ddd; color: #c00000; font-weight: bold;">{row['discrepancias']}</td>
         </tr>
         """
         
@@ -99,15 +116,34 @@ def buildHtmlSummary(monthlyDf, cameraDf, summaryDf, runTimestamp: str) -> str:
                 </tbody>
             </table>
 
+            <h3 style="margin-top: 25px; margin-bottom: 5px;">Resumen Reporte Historico: Tiendas con Discrepancias</h3>
+            <p style="margin: 0 0 10px 0; font-size: 12px; color: #555;">Se muestran {len(discrepancySummaryDf)} tienda(s) de la hoja Comparativo Canales que presentan discrepancia frente al listado maestro y cuentan con total de camaras activas mayor a 0:</p>
+            <table>
+                <thead>
+                    <tr>
+                        <th style="background-color: #0D5C75;">CECO</th>
+                        <th style="background-color: #0D5C75;">Tienda</th>
+                        <th style="background-color: #0D5C75;">Total de Camaras Activas</th>
+                        <th style="background-color: #0D5C75;">Total de Camaras Inactivas</th>
+                        <th style="background-color: #0D5C75;">Total de Camaras segun el Listado</th>
+                        <th style="background-color: #0D5C75;">Discrepancias</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {discrepancyRowsHtml}
+                </tbody>
+            </table>
+
             <div class="legend-box">
-                <b>Nota:</b> Ambos archivos Excel adjuntos incluyen una pestana <b>"Leyenda de Estados"</b> con la definicion tecnica, criticidad y accion recomendada para cada valor de la columna 'Estado Actual'.
+                <b>Nota:</b> Los archivos Excel de Historico y Alertas adjuntos incluyen una pestana <b>"Leyenda de Estados"</b> con la definicion tecnica, criticidad y accion recomendada para cada valor de la columna 'Estado Actual'.
             </div>
 
             <p style="margin-top: 15px;">
-                Se adjuntan los 2 reportes detallados en formato Excel:
+                Se adjuntan los 3 reportes detallados en formato Excel:
                 <ul>
                     <li><b>Historico del mes (-30 dias):</b> Pestanas con Resumen por DVR, Comparativo Canales (vs listado maestro de tracking), Camaras Observadas, Todas las Camaras y Leyenda Mensual.</li>
                     <li><b>Alertas del dia (D-1 a hoy):</b> Pestanas con Alertas por Camara, Resumen por DVR, Comparativo Canales (vs listado maestro de tracking) y Leyenda Alertas Diarias.</li>
+                    <li><b>Resumen reporte historico:</b> Vista depurada de la hoja Comparativo Canales con tiendas que cuentan con discrepancia y total de camaras activas mayor a 0.</li>
                 </ul>
             </p>
 
@@ -137,14 +173,17 @@ def executeMonitoringJob():
         
         # 2. generar libros excel
         print("[info] generando archivos excel con pestana de comparativo de canales, resumen y detalle...")
+        discrepancySummaryDf = ExcelExportService.filterHistoricalDiscrepancies(monthlyComparisonDf)
         monthlyExcelBytes = ExcelExportService.createMonthlyExcel(monthlyCameraDf, monthlySummaryDf, monthlyComparisonDf)
         dailyExcelBytes = ExcelExportService.createDailyAlertsExcel(cameraDf, summaryDf, dailyComparisonDf)
+        summaryReportBytes = ExcelExportService.createHistoricalSummaryExcel(discrepancySummaryDf)
         
         monthlyFileName = f"reporte_historico_camaras_mes_{dateStamp}.xlsx"
         dailyFileName = f"reporte_alertas_dvr_dia_{dateStamp}.xlsx"
+        summaryReportFileName = f"Resumen_reporte_historico_{dateStamp}.xlsx"
         
         # 3. construir cuerpo html
-        htmlContent = buildHtmlSummary(monthlyCameraDf, cameraDf, summaryDf, runTimestamp)
+        htmlContent = buildHtmlSummary(monthlyCameraDf, cameraDf, summaryDf, discrepancySummaryDf, runTimestamp)
         
         # 4. enviar por correo mediante microsoft graph api
         recipients = [email.strip() for email in Config.EMAIL_RECEPTOR.split(",") if email.strip()]
@@ -152,7 +191,8 @@ def executeMonitoringJob():
         
         attachments = [
             (monthlyFileName, monthlyExcelBytes),
-            (dailyFileName, dailyExcelBytes)
+            (dailyFileName, dailyExcelBytes),
+            (summaryReportFileName, summaryReportBytes)
         ]
         
         print(f"[info] enviando correo a: {recipients}...")
