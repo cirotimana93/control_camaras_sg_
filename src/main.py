@@ -1,3 +1,4 @@
+import re
 import sys
 import time
 from pathlib import Path
@@ -14,16 +15,50 @@ from src.services.DailyAlertService import DailyAlertService
 from src.services.ExcelExportService import ExcelExportService
 from src.utils.mailUtils import sendMailOffice365
 
-def buildHtmlSummary(monthlyDf, cameraDf, summaryDf, discrepancySummaryDf, runTimestamp: str) -> str:
-    totalCameras = len(monthlyDf)
-    camerasWithGaps = len(monthlyDf[(monthlyDf["dias sin grabacion acumulado"] > 0) | (monthlyDf["estado actual"] != "GRABANDO")])
-    totalDailyCameraAlerts = len(cameraDf)
-    totalDvrAlerts = len(summaryDf)
-    
-    # extraer top 8 de alertas detalladas por camara para vista previa en correo
-    previewRowsHtml = ""
-    for _, row in cameraDf.head(8).iterrows():
-        previewRowsHtml += f"""
+def extractDiscrepancyValue(discrepancyText: str) -> str:
+    match = re.search(r"\((-?\d+)\)", str(discrepancyText))
+    return match.group(1) if match else str(discrepancyText)
+
+def buildHtmlSummary(cameraDf, discrepancySummaryDf, emailMetrics: dict, runTimestamp: str) -> str:
+    tMetrics = emailMetrics.get("tiendas", {})
+    aMetrics = emailMetrics.get("agentes", {})
+
+    # devCt: cuadro 1 centrado unicamente en tiendas (excluyendo agentes) y mostrando valor numerico en camaras inactivas
+    if discrepancySummaryDf.empty:
+        storeDiscrepancyDf = discrepancySummaryDf
+    else:
+        isAgentStore = discrepancySummaryDf["tienda"].astype(str).str.lower().str.contains("agente", na=False)
+        storeDiscrepancyDf = discrepancySummaryDf[~isAgentStore]
+
+    discrepancyRowsHtml = ""
+    if storeDiscrepancyDf.empty:
+        discrepancyRowsHtml = '<tr><td colspan="5" style="padding: 10px; border: 1px solid #ddd; text-align: center; color: #555;">No se registran tiendas (sin agentes) con discrepancias y camaras activas mayores a 0.</td></tr>'
+    else:
+        for _, row in storeDiscrepancyDf.iterrows():
+            discrepancyVal = extractDiscrepancyValue(row["discrepancias"])
+            discrepancyRowsHtml += f"""
+        <tr>
+            <td style="padding: 7px; border: 1px solid #ddd;">{row['ceco']}</td>
+            <td style="padding: 7px; border: 1px solid #ddd;">{row['tienda']}</td>
+            <td style="padding: 7px; border: 1px solid #ddd; text-align: center;">{row['total de camaras activas']}</td>
+            <td style="padding: 7px; border: 1px solid #ddd; text-align: center;">{row['total de camaras segun el listado']}</td>
+            <td style="padding: 7px; border: 1px solid #ddd; text-align: center; color: #c00000; font-weight: bold;">{discrepancyVal}</td>
+        </tr>
+        """
+
+    # devCt: cuadro 2 centrado unicamente en agentes (sin listado maestro de comparacion)
+    if cameraDf.empty:
+        agentAlertsDf = cameraDf
+    else:
+        isAgentAlert = cameraDf["tienda"].astype(str).str.lower().str.contains("agente", na=False)
+        agentAlertsDf = cameraDf[isAgentAlert].head(8)
+
+    agentRowsHtml = ""
+    if agentAlertsDf.empty:
+        agentRowsHtml = '<tr><td colspan="7" style="padding: 10px; border: 1px solid #ddd; text-align: center; color: #555;">No se registran alertas activas de agentes en las ultimas 48 horas.</td></tr>'
+    else:
+        for _, row in agentAlertsDf.iterrows():
+            agentRowsHtml += f"""
         <tr>
             <td style="padding: 7px; border: 1px solid #ddd;">{row['ceco']}</td>
             <td style="padding: 7px; border: 1px solid #ddd;">{row['tienda']}</td>
@@ -32,23 +67,6 @@ def buildHtmlSummary(monthlyDf, cameraDf, summaryDf, discrepancySummaryDf, runTi
             <td style="padding: 7px; border: 1px solid #ddd; color: #c00000; font-weight: bold;">{row['tiempo sin grabacion']}</td>
             <td style="padding: 7px; border: 1px solid #ddd;">{row['estado actual']}</td>
             <td style="padding: 7px; border: 1px solid #ddd; font-size: 11px; color: #555;">{row['detalle']}</td>
-        </tr>
-        """
-
-    # construir tabla depurada de tiendas con discrepancias (sin columna c: total de puertos)
-    discrepancyRowsHtml = ""
-    if discrepancySummaryDf.empty:
-        discrepancyRowsHtml = '<tr><td colspan="6" style="padding: 10px; border: 1px solid #ddd; text-align: center; color: #555;">No se registran tiendas con discrepancias y camaras activas mayores a 0.</td></tr>'
-    else:
-        for _, row in discrepancySummaryDf.iterrows():
-            discrepancyRowsHtml += f"""
-        <tr>
-            <td style="padding: 7px; border: 1px solid #ddd;">{row['ceco']}</td>
-            <td style="padding: 7px; border: 1px solid #ddd;">{row['tienda']}</td>
-            <td style="padding: 7px; border: 1px solid #ddd; text-align: center;">{row['total de camaras activas']}</td>
-            <td style="padding: 7px; border: 1px solid #ddd; text-align: center;">{row['total de camaras inactivas']}</td>
-            <td style="padding: 7px; border: 1px solid #ddd; text-align: center;">{row['total de camaras segun el listado']}</td>
-            <td style="padding: 7px; border: 1px solid #ddd; color: #c00000; font-weight: bold;">{row['discrepancias']}</td>
         </tr>
         """
         
@@ -61,11 +79,14 @@ def buildHtmlSummary(monthlyDf, cameraDf, summaryDf, discrepancySummaryDf, runTi
             body {{ font-family: Arial, sans-serif; color: #333; line-height: 1.5; }}
             .container {{ max-width: 900px; margin: 0 auto; padding: 20px; }}
             .header {{ background-color: #1F4E79; color: white; padding: 15px 20px; border-radius: 6px 6px 0 0; }}
-            .card-container {{ display: flex; gap: 12px; margin: 20px 0; }}
+            .segment-title {{ margin: 18px 0 6px 0; font-size: 14px; color: #1F4E79; border-left: 4px solid #0D5C75; padding-left: 8px; }}
+            .segment-title-agents {{ margin: 18px 0 6px 0; font-size: 14px; color: #1F4E79; border-left: 4px solid #1F4E79; padding-left: 8px; }}
+            .card-container {{ display: flex; gap: 12px; margin: 10px 0 18px 0; }}
             .card {{ flex: 1; padding: 14px 12px; border-radius: 4px; background-color: #f8fafc; border: 1px solid #e2e8f0; text-align: center; }}
             .card-title {{ font-size: 11px; color: #64748b; text-transform: uppercase; font-weight: bold; }}
             .card-value {{ font-size: 22px; font-weight: bold; margin-top: 5px; color: #1e293b; }}
             .card-value-critical {{ font-size: 22px; font-weight: bold; margin-top: 5px; color: #b91c1c; }}
+            .card-sub {{ font-size: 11px; color: #64748b; margin-top: 4px; }}
             table {{ width: 100%; border-collapse: collapse; margin-top: 15px; font-size: 12px; }}
             th {{ background-color: #1F4E79; color: white; padding: 8px; border: 1px solid #ddd; text-align: left; }}
             .footer {{ margin-top: 30px; font-size: 12px; color: #777; border-top: 1px solid #ddd; padding-top: 10px; }}
@@ -76,29 +97,74 @@ def buildHtmlSummary(monthlyDf, cameraDf, summaryDf, discrepancySummaryDf, runTi
         <div class="container">
             <div class="header">
                 <h2 style="margin: 0;">Reporte de Monitoreo CCTV - Grabaciones DVR</h2>
-                <div style="font-size: 13px; opacity: 0.9; margin-top: 4px;">Fecha de ejecucion: {runTimestamp}</div>
+                <div style="font-size: 13px; opacity: 0.9; margin-top: 4px;">Fecha de ejecucion: {runTimestamp} | Resumen operativo: Ultimas 48 horas</div>
             </div>
             
+            <h4 class="segment-title">Tiendas (Ultimas 48 horas - excluye agentes)</h4>
             <div class="card-container">
                 <div class="card">
-                    <div class="card-title">Camaras Monitoreadas</div>
-                    <div class="card-value">{totalCameras}</div>
+                    <div class="card-title">CECOs Evaluados</div>
+                    <div class="card-value">{tMetrics.get('cecosEvaluated', 0)}</div>
+                    <div class="card-sub">{tMetrics.get('cecosWithReport48h', 0)} con reporte 48h</div>
                 </div>
                 <div class="card">
-                    <div class="card-title">Camaras con Falla/Perdida Mes</div>
-                    <div class="card-value-critical">{camerasWithGaps}</div>
+                    <div class="card-title">DVRs Unicos (48h)</div>
+                    <div class="card-value">{tMetrics.get('uniqueDvrs48h', 0)}</div>
+                    <div class="card-sub">{tMetrics.get('multiDvrCecos', 0)} CECO(s) con 2+ DVRs</div>
                 </div>
                 <div class="card">
-                    <div class="card-title">DVRs Alerta (>60m)</div>
-                    <div class="card-value-critical">{totalDvrAlerts}</div>
+                    <div class="card-title">Camaras Unicas (48h)</div>
+                    <div class="card-value">{tMetrics.get('uniqueCameras48h', 0)}</div>
                 </div>
                 <div class="card">
-                    <div class="card-title">Camaras en Alerta (>60m)</div>
-                    <div class="card-value-critical">{totalDailyCameraAlerts}</div>
+                    <div class="card-title">Camaras con Falla (48h)</div>
+                    <div class="card-value-critical">{tMetrics.get('failedCameras48h', 0)}</div>
+                    <div class="card-sub">en {tMetrics.get('discrepancyCecos', 0)} tienda(s) por discrepancia</div>
                 </div>
             </div>
 
-            <h3 style="margin-bottom: 5px;">Vista Previa: Detalle de Camaras sin Grabacion Activa</h3>
+            <h4 class="segment-title-agents">Agentes (Ultimas 48 horas)</h4>
+            <div class="card-container">
+                <div class="card">
+                    <div class="card-title">CECOs Evaluados</div>
+                    <div class="card-value">{aMetrics.get('cecosEvaluated', 0)}</div>
+                    <div class="card-sub">{aMetrics.get('cecosWithReport48h', 0)} con reporte 48h</div>
+                </div>
+                <div class="card">
+                    <div class="card-title">DVRs Unicos (48h)</div>
+                    <div class="card-value">{aMetrics.get('uniqueDvrs48h', 0)}</div>
+                    <div class="card-sub">{aMetrics.get('multiDvrCecos', 0)} CECO(s) con 2+ DVRs</div>
+                </div>
+                <div class="card">
+                    <div class="card-title">Camaras Unicas (48h)</div>
+                    <div class="card-value">{aMetrics.get('uniqueCameras48h', 0)}</div>
+                </div>
+                <div class="card">
+                    <div class="card-title">Camaras con Falla (48h)</div>
+                    <div class="card-value-critical">{aMetrics.get('failedCameras48h', 0)}</div>
+                    <div class="card-sub">en {aMetrics.get('affectedCecos48h', 0)} agente(s) (+{aMetrics.get('offlineCecos48h', 0)} sin reporte &gt;48h)</div>
+                </div>
+            </div>
+
+            <h3 style="margin-top: 25px; margin-bottom: 5px;">Resumen de Tiendas con Discrepancias (Solo Tiendas - Sin Agentes)</h3>
+            <p style="margin: 0 0 10px 0; font-size: 12px; color: #555;">Se muestran {len(storeDiscrepancyDf)} tienda(s) (excluyendo agentes) con discrepancia frente al listado maestro y con total de camaras activas mayor a 0 en las ultimas 48 horas:</p>
+            <table>
+                <thead>
+                    <tr>
+                        <th style="background-color: #0D5C75;">CECO</th>
+                        <th style="background-color: #0D5C75;">Tienda</th>
+                        <th style="background-color: #0D5C75;">Total de Camaras Activas</th>
+                        <th style="background-color: #0D5C75;">Total de Camaras segun el Listado</th>
+                        <th style="background-color: #0D5C75;">Camaras Inactivas</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {discrepancyRowsHtml}
+                </tbody>
+            </table>
+
+            <h3 style="margin-top: 25px; margin-bottom: 5px;">Vista Previa: Detalle de Camaras sin Grabacion Activa - Agentes (Ultimas 48h)</h3>
+            <p style="margin: 0 0 10px 0; font-size: 12px; color: #555;">Se muestra el detalle enfocado unicamente en agentes (sin listado maestro de comparacion) correspondiente a las ultimas 48 horas:</p>
             <table>
                 <thead>
                     <tr>
@@ -112,25 +178,7 @@ def buildHtmlSummary(monthlyDf, cameraDf, summaryDf, discrepancySummaryDf, runTi
                     </tr>
                 </thead>
                 <tbody>
-                    {previewRowsHtml}
-                </tbody>
-            </table>
-
-            <h3 style="margin-top: 25px; margin-bottom: 5px;">Resumen Reporte Historico: Tiendas con Discrepancias</h3>
-            <p style="margin: 0 0 10px 0; font-size: 12px; color: #555;">Se muestran {len(discrepancySummaryDf)} tienda(s) de la hoja Comparativo Canales que presentan discrepancia frente al listado maestro y cuentan con total de camaras activas mayor a 0:</p>
-            <table>
-                <thead>
-                    <tr>
-                        <th style="background-color: #0D5C75;">CECO</th>
-                        <th style="background-color: #0D5C75;">Tienda</th>
-                        <th style="background-color: #0D5C75;">Total de Camaras Activas</th>
-                        <th style="background-color: #0D5C75;">Total de Camaras Inactivas</th>
-                        <th style="background-color: #0D5C75;">Total de Camaras segun el Listado</th>
-                        <th style="background-color: #0D5C75;">Discrepancias</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {discrepancyRowsHtml}
+                    {agentRowsHtml}
                 </tbody>
             </table>
 
@@ -182,8 +230,9 @@ def executeMonitoringJob():
         dailyFileName = f"reporte_alertas_dvr_dia_{dateStamp}.xlsx"
         summaryReportFileName = f"Resumen_reporte_historico_{dateStamp}.xlsx"
         
-        # 3. construir cuerpo html
-        htmlContent = buildHtmlSummary(monthlyCameraDf, cameraDf, summaryDf, discrepancySummaryDf, runTimestamp)
+        # 3. construir cuerpo html (enfocado en ultimas 48h separado en tiendas y agentes)
+        emailMetrics = DailyAlertService.getEmailMetrics48h(dailyComparisonDf, 48)
+        htmlContent = buildHtmlSummary(cameraDf, discrepancySummaryDf, emailMetrics, runTimestamp)
         
         # 4. enviar por correo mediante microsoft graph api
         recipients = [email.strip() for email in Config.EMAIL_RECEPTOR.split(",") if email.strip()]

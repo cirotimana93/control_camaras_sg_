@@ -211,3 +211,119 @@ class DailyAlertService:
         comparisonDf = pd.DataFrame(comparisonRows).sort_values("ceco")
         return cameraDf, summaryDf, comparisonDf
 
+    @staticmethod
+    def getEmailMetrics48h(comparisonDf: pd.DataFrame, hoursInterval: int = 48) -> dict:
+        # devCt: obtener conteos reales de ultimas 48h separados en tiendas y agentes
+        telemetryQuery = """
+        WITH latest_48h AS (
+            SELECT DISTINCT ON (r.store_ceco, r.dvr_id, r.channel)
+                r.store_ceco,
+                CASE WHEN LOWER(s.name) LIKE '%%agente%%' THEN 'AGENTES' ELSE 'TIENDAS' END AS segment,
+                r.dvr_id
+            FROM sch_cctv.tbl_dvr_recording_status r
+            JOIN sch_cctv.tbl_store s ON s.ceco = r.store_ceco AND s.status = 1 AND s.delete_at IS NULL
+            WHERE r.delete_at IS NULL
+              AND r.captured_at_utc >= NOW() - make_interval(hours => %s)
+            ORDER BY r.store_ceco, r.dvr_id, r.channel, r.captured_at_utc DESC
+        ),
+        per_ceco AS (
+            SELECT
+                segment,
+                store_ceco,
+                COUNT(DISTINCT dvr_id) AS dvr_count
+            FROM latest_48h
+            GROUP BY segment, store_ceco
+        ),
+        multi_dvr_summary AS (
+            SELECT
+                segment,
+                COUNT(*) FILTER (WHERE dvr_count > 1)::int AS multi_dvr_cecos
+            FROM per_ceco
+            GROUP BY segment
+        )
+        SELECT
+            l.segment,
+            COUNT(DISTINCT l.store_ceco)::int AS cecos_48h,
+            COUNT(DISTINCT l.dvr_id)::int AS unique_dvrs_48h,
+            COUNT(*)::int AS unique_cameras_48h,
+            COALESCE(m.multi_dvr_cecos, 0)::int AS multi_dvr_cecos
+        FROM latest_48h l
+        LEFT JOIN multi_dvr_summary m ON m.segment = l.segment
+        GROUP BY l.segment, m.multi_dvr_cecos;
+        """
+
+        dbStats = {
+            "TIENDAS": {"cecosWithReport48h": 0, "uniqueDvrs48h": 0, "uniqueCameras48h": 0, "multiDvrCecos": 0},
+            "AGENTES": {"cecosWithReport48h": 0, "uniqueDvrs48h": 0, "uniqueCameras48h": 0, "multiDvrCecos": 0}
+        }
+
+        with getDbConnection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(telemetryQuery, (hoursInterval,))
+                for segment, cecos48h, uniqueDvrs48h, uniqueCameras48h, multiDvrCecos in cursor.fetchall():
+                    if segment in dbStats:
+                        dbStats[segment] = {
+                            "cecosWithReport48h": int(cecos48h),
+                            "uniqueDvrs48h": int(uniqueDvrs48h),
+                            "uniqueCameras48h": int(uniqueCameras48h),
+                            "multiDvrCecos": int(multiDvrCecos)
+                        }
+
+        storeCecos = 0
+        storeFailedCameras48h = 0
+        storeDiscrepancyCecos = 0
+        agentCecos = 0
+        agentFailedCameras48h = 0
+        agentAffected48h = 0
+        agentOffline48h = 0
+
+        if not comparisonDf.empty:
+            isAgent = comparisonDf["tienda"].astype(str).str.lower().str.contains("agente", na=False)
+            storeCompDf = comparisonDf[~isAgent]
+            agentCompDf = comparisonDf[isAgent]
+
+            storeCecos = len(storeCompDf)
+            # devCt: para la cabecera del correo considerar solo tiendas con camaras activas mayores a cero
+            storeDiscDf = storeCompDf[
+                storeCompDf["discrepancias"].astype(str).str.startswith("Discrepancia")
+                & (pd.to_numeric(storeCompDf["total de camaras activas"], errors="coerce").fillna(0) > 0)
+            ]
+            if not storeDiscDf.empty:
+                diffs = pd.to_numeric(
+                    storeDiscDf["discrepancias"].astype(str).str.extract(r"\((-?\d+)\)")[0],
+                    errors="coerce"
+                ).fillna(0).astype(int)
+                positiveDiffs = diffs[diffs > 0]
+                storeFailedCameras48h = int(positiveDiffs.sum())
+                storeDiscrepancyCecos = int(len(positiveDiffs))
+
+            agentCecos = len(agentCompDf)
+            if agentCecos > 0:
+                inactiveCounts = pd.to_numeric(agentCompDf["total de camaras inactivas"], errors="coerce").fillna(0).astype(int)
+                portCounts = pd.to_numeric(agentCompDf["total de puertos"], errors="coerce").fillna(0).astype(int)
+                agentFailedCameras48h = int(inactiveCounts.sum())
+                agentAffected48h = int((inactiveCounts > 0).sum())
+                agentOffline48h = int((portCounts == 0).sum())
+
+        return {
+            "tiendas": {
+                "cecosEvaluated": storeCecos,
+                "cecosWithReport48h": dbStats["TIENDAS"]["cecosWithReport48h"],
+                "uniqueDvrs48h": dbStats["TIENDAS"]["uniqueDvrs48h"],
+                "multiDvrCecos": dbStats["TIENDAS"]["multiDvrCecos"],
+                "uniqueCameras48h": dbStats["TIENDAS"]["uniqueCameras48h"],
+                "failedCameras48h": storeFailedCameras48h,
+                "discrepancyCecos": storeDiscrepancyCecos
+            },
+            "agentes": {
+                "cecosEvaluated": agentCecos,
+                "cecosWithReport48h": dbStats["AGENTES"]["cecosWithReport48h"],
+                "uniqueDvrs48h": dbStats["AGENTES"]["uniqueDvrs48h"],
+                "multiDvrCecos": dbStats["AGENTES"]["multiDvrCecos"],
+                "uniqueCameras48h": dbStats["AGENTES"]["uniqueCameras48h"],
+                "failedCameras48h": agentFailedCameras48h,
+                "affectedCecos48h": agentAffected48h,
+                "offlineCecos48h": agentOffline48h
+            }
+        }
+
