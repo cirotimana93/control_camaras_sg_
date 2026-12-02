@@ -14,55 +14,100 @@ class MonthlyReportService:
         targetDates = [(now.date() - timedelta(days=i)) for i in range(daysBack - 1, -1, -1)]
         requiredMonths = sorted(list(set(d.strftime("%Y-%m") for d in targetDates)))
 
+        # devCt: partir desde latest_status por (ceco, dvr_id, channel) para evitar colision en tiendas multi-dvr y conservar fallback para tiendas sin telemetria reciente
         query = """
         WITH latest_status AS (
-            SELECT DISTINCT ON (store_ceco, channel)
+            SELECT DISTINCT ON (store_ceco, dvr_id, channel)
                 store_ceco,
+                dvr_id,
                 channel,
+                camera_name,
                 is_online,
                 is_recording,
                 captured_at_utc
             FROM sch_cctv.tbl_dvr_recording_status
-            WHERE captured_at_utc >= NOW() - INTERVAL '7 days'
-            ORDER BY store_ceco, channel, captured_at_utc DESC
+            WHERE delete_at IS NULL
+              AND captured_at_utc >= NOW() - INTERVAL '7 days'
+            ORDER BY store_ceco, dvr_id, channel, captured_at_utc DESC
+        ),
+        active_cameras AS (
+            SELECT
+                ls.store_ceco,
+                s.name AS store_name,
+                ls.dvr_id::varchar AS dvr_id,
+                ls.channel,
+                COALESCE(ls.camera_name, cal.camera_name) AS camera_name,
+                cal.year_month,
+                cal.day_mask,
+                COALESCE(ls.is_recording, false) AS is_recording,
+                COALESCE(ls.is_online, false) AS is_online,
+                ls.captured_at_utc
+            FROM latest_status ls
+            JOIN sch_cctv.tbl_store s ON s.ceco = ls.store_ceco AND s.status = 1 AND s.delete_at IS NULL
+            LEFT JOIN sch_cctv.tbl_dvr_recording_calendar cal
+                ON cal.store_ceco = ls.store_ceco
+               AND cal.channel = ls.channel
+               AND cal.year_month = ANY(%s)
+            UNION ALL
+            SELECT
+                cal.store_ceco,
+                s.name AS store_name,
+                'CALENDAR_FALLBACK'::varchar AS dvr_id,
+                cal.channel,
+                cal.camera_name,
+                cal.year_month,
+                cal.day_mask,
+                false AS is_recording,
+                false AS is_online,
+                NULL::timestamptz AS captured_at_utc
+            FROM sch_cctv.tbl_dvr_recording_calendar cal
+            JOIN sch_cctv.tbl_store s ON s.ceco = cal.store_ceco AND s.status = 1 AND s.delete_at IS NULL
+            WHERE cal.year_month = ANY(%s)
+              AND NOT EXISTS (
+                  SELECT 1 FROM latest_status ls WHERE ls.store_ceco = cal.store_ceco
+              )
         )
-        SELECT 
-            cal.store_ceco,
-            s.name AS store_name,
-            cal.channel,
-            cal.camera_name,
-            cal.year_month,
-            cal.day_mask,
-            COALESCE(ls.is_recording, false) AS is_recording,
-            COALESCE(ls.is_online, false) AS is_online,
-            ls.captured_at_utc
-        FROM sch_cctv.tbl_dvr_recording_calendar cal
-        JOIN sch_cctv.tbl_store s ON s.ceco = cal.store_ceco AND s.status = 1 AND s.delete_at IS NULL
-        LEFT JOIN latest_status ls ON ls.store_ceco = cal.store_ceco AND ls.channel = cal.channel
-        WHERE cal.year_month = ANY(%s)
-        ORDER BY s.name, cal.channel;
+        SELECT
+            store_ceco,
+            store_name,
+            dvr_id,
+            channel,
+            camera_name,
+            year_month,
+            day_mask,
+            is_recording,
+            is_online,
+            captured_at_utc
+        FROM active_cameras
+        ORDER BY store_name, dvr_id, channel;
         """
 
-        activeStoresQuery = """
-        SELECT ceco, name 
-        FROM sch_cctv.tbl_store 
-        WHERE status = 1 AND delete_at IS NULL 
-        ORDER BY ceco;
+        comparisonQuery = """
+        SELECT 
+            s.ceco,
+            s.name AS store_name,
+            COALESCE(d.reported_channels, 0) AS reported_channels,
+            COALESCE(d.recording_channels, 0) AS recording_channels,
+            d.last_report_at
+        FROM sch_cctv.tbl_store s
+        LEFT JOIN sch_cctv.fn_getstoredvrmonitoringsummary(%s) d ON d.store_ceco = s.ceco
+        WHERE s.status = 1 AND s.delete_at IS NULL
+        ORDER BY s.ceco;
         """
 
         with getDbConnection() as connection:
             with connection.cursor() as cursor:
-                cursor.execute(query, (requiredMonths,))
+                cursor.execute(query, (requiredMonths, requiredMonths))
                 rows = cursor.fetchall()
 
-                cursor.execute(activeStoresQuery)
-                activeStores = cursor.fetchall()
+                cursor.execute(comparisonQuery, (48,))
+                compDbRows = cursor.fetchall()
 
         # organizar mascaras por camara y mes
         cameraMap = {}
         for row in rows:
-            storeCeco, storeName, channel, cameraName, yearMonth, dayMask, isRecording, isOnline, capturedAt = row
-            cameraKey = (storeCeco, channel)
+            storeCeco, storeName, dvrId, channel, cameraName, yearMonth, dayMask, isRecording, isOnline, capturedAt = row
+            cameraKey = (storeCeco, dvrId, channel)
             
             if cameraKey not in cameraMap:
                 cameraMap[cameraKey] = {
@@ -75,10 +120,11 @@ class MonthlyReportService:
                     "isOnline": isOnline,
                     "capturedAt": capturedAt
                 }
-            cameraMap[cameraKey]["masks"][yearMonth] = dayMask or ""
+            if yearMonth is not None:
+                cameraMap[cameraKey]["masks"][yearMonth] = dayMask or ""
 
         processedRows = []
-        for (storeCeco, channel), data in cameraMap.items():
+        for (storeCeco, dvrId, channel), data in cameraMap.items():
             missingDates = []
             
             # evaluar cada fecha dentro de la ventana de 30 dias
@@ -133,7 +179,7 @@ class MonthlyReportService:
             totalCams = len(group)
             observedCams = group[(group["dias sin grabacion acumulado"] > 0) | (group["estado actual"] != "GRABANDO")]
             
-            affectedChannels = ", ".join(str(ch) for ch in observedCams["canal"].tolist()) if len(observedCams) > 0 else "Ninguno"
+            affectedChannels = ", ".join(str(ch) for ch in sorted(observedCams["canal"].unique().tolist())) if len(observedCams) > 0 else "Ninguno"
             maxDays = int(observedCams["dias sin grabacion acumulado"].max()) if len(observedCams) > 0 else 0
             
             states = set(group["estado actual"].unique())
@@ -163,21 +209,20 @@ class MonthlyReportService:
             ascending=[False, False]
         )
 
-        # devCt: generacion de hoja comparativa con listado maestro de tracking (solo tiendas activas)
+        # devCt: generacion de comparativo de canales con resumen real por tienda para evitar colision en tiendas multi-dvr
         trackingMap = getTrackingChannelsMap()
-        cameraGroupByCeco = dict(tuple(cameraDf.groupby("ceco"))) if len(cameraDf) > 0 else {}
         comparisonList = []
 
-        for storeCeco, storeName in activeStores:
-            if storeCeco in cameraGroupByCeco:
-                group = cameraGroupByCeco[storeCeco]
-                totalCams = len(group)
-                activeCams = len(group[group["estado actual"] == "GRABANDO"])
-                inactiveCams = totalCams - activeCams
-            else:
-                totalCams = 0
+        for storeCeco, storeName, reportedCh, recordingCh, lastReportAt in compDbRows:
+            opMinutes = getOperatingMinutesWithoutReport(lastReportAt, now)
+
+            # devCt: si el dvr no tiene reporte o supera 60 minutos en horario operativo sin reporte, sus camaras activas son 0
+            if opMinutes is None or opMinutes > 60:
                 activeCams = 0
-                inactiveCams = 0
+            else:
+                activeCams = recordingCh
+
+            inactiveCams = max(0, reportedCh - activeCams)
 
             # devCt: calculo de discrepancias frente al tracking maestro (col f menos col d: listado menos camaras activas)
             if storeCeco in trackingMap:
@@ -195,7 +240,7 @@ class MonthlyReportService:
             comparisonList.append({
                 "ceco": storeCeco,
                 "tienda": storeName,
-                "total de puertos": totalCams,
+                "total de puertos": reportedCh,
                 "total de camaras activas": activeCams,
                 "total de camaras inactivas": inactiveCams,
                 "total de camaras segun el listado": trackingDisplay,
