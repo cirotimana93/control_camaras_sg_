@@ -272,6 +272,8 @@ class DailyAlertService:
         storeCecos = 0
         storeFailedCameras48h = 0
         storeDiscrepancyCecos = 0
+        zeroActiveStores = 0
+        zeroActiveCameras = 0
         agentCecos = 0
         agentFailedCameras48h = 0
         agentAffected48h = 0
@@ -283,11 +285,11 @@ class DailyAlertService:
             agentCompDf = comparisonDf[isAgent]
 
             storeCecos = len(storeCompDf)
-            # devCt: para la cabecera del correo considerar solo tiendas con camaras activas mayores a cero
-            storeDiscDf = storeCompDf[
-                storeCompDf["discrepancias"].astype(str).str.startswith("Discrepancia")
-                & (pd.to_numeric(storeCompDf["total de camaras activas"], errors="coerce").fillna(0) > 0)
-            ]
+            activeStoreCams = pd.to_numeric(storeCompDf["total de camaras activas"], errors="coerce").fillna(0)
+            hasStoreDiscrepancy = storeCompDf["discrepancias"].astype(str).str.startswith("Discrepancia")
+
+            # devCt: para la tarjeta de falla parcial considerar tiendas con camaras activas > 0
+            storeDiscDf = storeCompDf[hasStoreDiscrepancy & (activeStoreCams > 0)]
             if not storeDiscDf.empty:
                 diffs = pd.to_numeric(
                     storeDiscDf["discrepancias"].astype(str).str.extract(r"\((-?\d+)\)")[0],
@@ -296,6 +298,17 @@ class DailyAlertService:
                 positiveDiffs = diffs[diffs > 0]
                 storeFailedCameras48h = int(positiveDiffs.sum())
                 storeDiscrepancyCecos = int(len(positiveDiffs))
+
+            # devCt: tiendas con discrepancia y 0 camaras activas (dvr sin reporte o sin grabacion)
+            storeZeroActiveDf = storeCompDf[hasStoreDiscrepancy & (activeStoreCams == 0)]
+            if not storeZeroActiveDf.empty:
+                zeroDiffs = pd.to_numeric(
+                    storeZeroActiveDf["discrepancias"].astype(str).str.extract(r"\((-?\d+)\)")[0],
+                    errors="coerce"
+                ).fillna(0).astype(int)
+                zeroPositiveDiffs = zeroDiffs[zeroDiffs > 0]
+                zeroActiveStores = int(len(zeroPositiveDiffs))
+                zeroActiveCameras = int(zeroPositiveDiffs.sum())
 
             agentCecos = len(agentCompDf)
             if agentCecos > 0:
@@ -313,7 +326,9 @@ class DailyAlertService:
                 "multiDvrCecos": dbStats["TIENDAS"]["multiDvrCecos"],
                 "uniqueCameras48h": dbStats["TIENDAS"]["uniqueCameras48h"],
                 "failedCameras48h": storeFailedCameras48h,
-                "discrepancyCecos": storeDiscrepancyCecos
+                "discrepancyCecos": storeDiscrepancyCecos,
+                "zeroActiveStores": zeroActiveStores,
+                "zeroActiveCameras": zeroActiveCameras
             },
             "agentes": {
                 "cecosEvaluated": agentCecos,

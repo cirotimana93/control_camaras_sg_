@@ -19,7 +19,7 @@ def extractDiscrepancyValue(discrepancyText: str) -> str:
     match = re.search(r"\((-?\d+)\)", str(discrepancyText))
     return match.group(1) if match else str(discrepancyText)
 
-def buildHtmlSummary(cameraDf, discrepancySummaryDf, emailMetrics: dict, runTimestamp: str) -> str:
+def buildHtmlSummary(cameraDf, summaryDf, dailyComparisonDf, discrepancySummaryDf, emailMetrics: dict, runTimestamp: str) -> str:
     tMetrics = emailMetrics.get("tiendas", {})
     aMetrics = emailMetrics.get("agentes", {})
 
@@ -46,7 +46,73 @@ def buildHtmlSummary(cameraDf, discrepancySummaryDf, emailMetrics: dict, runTime
         </tr>
         """
 
-    # devCt: cuadro 2 centrado unicamente en agentes (sin listado maestro de comparacion)
+    # devCt: cuadro 2 centrado en tiendas (sin agentes) con discrepancia y 0 camaras activas cruzado con el motivo de summaryDf
+    summaryLookup = {}
+    if not summaryDf.empty:
+        for _, sRow in summaryDf.iterrows():
+            summaryLookup[str(sRow["ceco"]).strip()] = {
+                "tiempo": str(sRow.get("tiempo sin grabacion", "sin dato")),
+                "estado": str(sRow.get("estado actual", "OFFLINE / SIN REPORTE")),
+                "detalle": str(sRow.get("detalle", "dvr sin comunicacion o sin grabacion activa"))
+            }
+
+    zeroActiveRows = []
+    if not dailyComparisonDf.empty:
+        isAgentZero = dailyComparisonDf["tienda"].astype(str).str.lower().str.contains("agente", na=False)
+        hasDiscZero = dailyComparisonDf["discrepancias"].astype(str).str.startswith("Discrepancia")
+        hasZeroActive = dailyComparisonDf["total de camaras activas"].fillna(0).astype(int) == 0
+        storeZeroActiveDf = dailyComparisonDf[(~isAgentZero) & hasDiscZero & hasZeroActive]
+
+        for _, row in storeZeroActiveDf.iterrows():
+            cecoKey = str(row["ceco"]).strip()
+            alertInfo = summaryLookup.get(cecoKey, {
+                "tiempo": "sin dato",
+                "estado": "OFFLINE / SIN REPORTE",
+                "detalle": "dvr sin comunicacion o sin grabacion activa"
+            })
+            tiempoStr = alertInfo["tiempo"]
+            estadoStr = alertInfo["estado"]
+
+            if "mas de 48 horas" in tiempoStr.lower():
+                priority = 0
+            elif "OFFLINE / SIN REPORTE (>24H)" in estadoStr:
+                priority = 1
+            elif "NO GRABA NINGUN CANAL" in estadoStr:
+                priority = 2
+            elif "SIN REPORTE (>60 MIN)" in estadoStr:
+                priority = 3
+            else:
+                priority = 4
+
+            zeroActiveRows.append({
+                "priority": priority,
+                "ceco": cecoKey,
+                "tienda": row["tienda"],
+                "listado": row["total de camaras segun el listado"],
+                "tiempo": tiempoStr,
+                "estado": estadoStr,
+                "detalle": alertInfo["detalle"]
+            })
+
+    zeroActiveRows.sort(key=lambda item: (item["priority"], item["ceco"]))
+
+    zeroActiveRowsHtml = ""
+    if not zeroActiveRows:
+        zeroActiveRowsHtml = '<tr><td colspan="6" style="padding: 10px; border: 1px solid #ddd; text-align: center; color: #555;">No se registran tiendas (sin agentes) con 0 camaras operativas.</td></tr>'
+    else:
+        for item in zeroActiveRows:
+            zeroActiveRowsHtml += f"""
+        <tr>
+            <td style="padding: 7px; border: 1px solid #ddd;">{item['ceco']}</td>
+            <td style="padding: 7px; border: 1px solid #ddd;">{item['tienda']}</td>
+            <td style="padding: 7px; border: 1px solid #ddd; text-align: center; color: #c00000; font-weight: bold;">{item['listado']}</td>
+            <td style="padding: 7px; border: 1px solid #ddd; color: #c00000; font-weight: bold;">{item['tiempo']}</td>
+            <td style="padding: 7px; border: 1px solid #ddd;">{item['estado']}</td>
+            <td style="padding: 7px; border: 1px solid #ddd; font-size: 11px; color: #555;">{item['detalle']}</td>
+        </tr>
+        """
+
+    # devCt: cuadro 3 centrado unicamente en agentes (sin listado maestro de comparacion)
     if cameraDf.empty:
         agentAlertsDf = cameraDf
     else:
@@ -82,7 +148,7 @@ def buildHtmlSummary(cameraDf, discrepancySummaryDf, emailMetrics: dict, runTime
             .segment-title {{ margin: 18px 0 6px 0; font-size: 14px; color: #1F4E79; border-left: 4px solid #0D5C75; padding-left: 8px; }}
             .segment-title-agents {{ margin: 18px 0 6px 0; font-size: 14px; color: #1F4E79; border-left: 4px solid #1F4E79; padding-left: 8px; }}
             .card-container {{ display: flex; gap: 12px; margin: 10px 0 18px 0; }}
-            .card {{ flex: 1; padding: 14px 12px; border-radius: 4px; background-color: #f8fafc; border: 1px solid #e2e8f0; text-align: center; }}
+            .card {{ flex: 1; padding: 12px 10px; border-radius: 4px; background-color: #f8fafc; border: 1px solid #e2e8f0; text-align: center; }}
             .card-title {{ font-size: 11px; color: #64748b; text-transform: uppercase; font-weight: bold; }}
             .card-value {{ font-size: 22px; font-weight: bold; margin-top: 5px; color: #1e293b; }}
             .card-value-critical {{ font-size: 22px; font-weight: bold; margin-top: 5px; color: #b91c1c; }}
@@ -100,7 +166,7 @@ def buildHtmlSummary(cameraDf, discrepancySummaryDf, emailMetrics: dict, runTime
                 <div style="font-size: 13px; opacity: 0.9; margin-top: 4px;">Fecha de ejecucion: {runTimestamp} | Resumen operativo: Ultimas 48 horas</div>
             </div>
             
-            <h4 class="segment-title">Tiendas (Ultimas 48 horas - excluye agentes)</h4>
+            <h4 class="segment-title">Tiendas (Ultimas 48 horas)</h4>
             <div class="card-container">
                 <div class="card">
                     <div class="card-title">CECOs Evaluados</div>
@@ -117,9 +183,14 @@ def buildHtmlSummary(cameraDf, discrepancySummaryDf, emailMetrics: dict, runTime
                     <div class="card-value">{tMetrics.get('uniqueCameras48h', 0)}</div>
                 </div>
                 <div class="card">
-                    <div class="card-title">Camaras con Falla (48h)</div>
+                    <div class="card-title">Camaras con Falla Parcial (48h)</div>
                     <div class="card-value-critical">{tMetrics.get('failedCameras48h', 0)}</div>
-                    <div class="card-sub">en {tMetrics.get('discrepancyCecos', 0)} tienda(s) por discrepancia</div>
+                    <div class="card-sub">en {tMetrics.get('discrepancyCecos', 0)} tienda(s) con DVR activo</div>
+                </div>
+                <div class="card">
+                    <div class="card-title">Tiendas con Observación en el DVR</div>
+                    <div class="card-value-critical">{tMetrics.get('zeroActiveStores', 0)}</div>
+                    
                 </div>
             </div>
 
@@ -146,8 +217,8 @@ def buildHtmlSummary(cameraDf, discrepancySummaryDf, emailMetrics: dict, runTime
                 </div>
             </div>
 
-            <h3 style="margin-top: 25px; margin-bottom: 5px;">Resumen de Tiendas con Discrepancias (Solo Tiendas - Sin Agentes)</h3>
-            <p style="margin: 0 0 10px 0; font-size: 12px; color: #555;">Se muestran {len(storeDiscrepancyDf)} tienda(s) (excluyendo agentes) con discrepancia frente al listado maestro y con total de camaras activas mayor a 0 en las ultimas 48 horas:</p>
+            <h3 style="margin-top: 25px; margin-bottom: 5px;">Tiendas con Observación en sus Camaras</h3>
+            <p style="margin: 0 0 10px 0; font-size: 12px; color: #555;">Se muestran {len(storeDiscrepancyDf)} tienda(s) con discrepancia frente al listado maestro y con total de camaras activas mayor a 0 en las ultimas 48 horas:</p>
             <table>
                 <thead>
                     <tr>
@@ -163,8 +234,26 @@ def buildHtmlSummary(cameraDf, discrepancySummaryDf, emailMetrics: dict, runTime
                 </tbody>
             </table>
 
+            <h3 style="margin-top: 25px; margin-bottom: 5px;">Tiendas con Observación en el DVR</h3>
+            <p style="margin: 0 0 10px 0; font-size: 12px; color: #555;">Se muestran {len(zeroActiveRows)} tienda(s) que presentan alguna alerta en su DVR:</p>
+            <table>
+                <thead>
+                    <tr>
+                        <th style="background-color: #8B1E1E;">CECO</th>
+                        <th style="background-color: #8B1E1E;">Tienda</th>
+                        <th style="background-color: #8B1E1E;">Camaras segun Listado</th>
+                        <th style="background-color: #8B1E1E;">Tiempo sin Reporte</th>
+                        <th style="background-color: #8B1E1E;">Estado Actual</th>
+                        <th style="background-color: #8B1E1E;">Detalle</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {zeroActiveRowsHtml}
+                </tbody>
+            </table>
+
             <h3 style="margin-top: 25px; margin-bottom: 5px;">Vista Previa: Detalle de Camaras sin Grabacion Activa - Agentes (Ultimas 48h)</h3>
-            <p style="margin: 0 0 10px 0; font-size: 12px; color: #555;">Se muestra el detalle enfocado unicamente en agentes (sin listado maestro de comparacion) correspondiente a las ultimas 48 horas:</p>
+            <p style="margin: 0 0 10px 0; font-size: 12px; color: #555;">Se muestra el detalle enfocado unicamente en agentes correspondiente a las ultimas 48 horas:</p>
             <table>
                 <thead>
                     <tr>
@@ -232,7 +321,7 @@ def executeMonitoringJob():
         
         # 3. construir cuerpo html (enfocado en ultimas 48h separado en tiendas y agentes)
         emailMetrics = DailyAlertService.getEmailMetrics48h(dailyComparisonDf, 48)
-        htmlContent = buildHtmlSummary(cameraDf, discrepancySummaryDf, emailMetrics, runTimestamp)
+        htmlContent = buildHtmlSummary(cameraDf, summaryDf, dailyComparisonDf, discrepancySummaryDf, emailMetrics, runTimestamp)
         
         # 4. enviar por correo mediante microsoft graph api
         recipients = [email.strip() for email in Config.EMAIL_RECEPTOR.split(",") if email.strip()]
