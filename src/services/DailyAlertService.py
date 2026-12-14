@@ -212,6 +212,40 @@ class DailyAlertService:
         return cameraDf, summaryDf, comparisonDf
 
     @staticmethod
+    def _computeSegmentDiscrepancyMetrics(segmentDf: pd.DataFrame) -> dict:
+        if segmentDf.empty:
+            return {
+                "cecosEvaluated": 0,
+                "failedCameras48h": 0,
+                "discrepancyCecos": 0,
+                "zeroActiveStores": 0,
+                "zeroActiveCameras": 0
+            }
+
+        activeCams = pd.to_numeric(segmentDf["total de camaras activas"], errors="coerce").fillna(0)
+        hasDiscrepancy = segmentDf["discrepancias"].astype(str).str.startswith("Discrepancia")
+
+        def _positiveDiscrepancies(subDf: pd.DataFrame) -> pd.Series:
+            if subDf.empty:
+                return pd.Series([], dtype="int64")
+            diffs = pd.to_numeric(
+                subDf["discrepancias"].astype(str).str.extract(r"\((-?\d+)\)")[0],
+                errors="coerce"
+            ).fillna(0).astype(int)
+            return diffs[diffs > 0]
+
+        partialDiffs = _positiveDiscrepancies(segmentDf[hasDiscrepancy & (activeCams > 0)])
+        zeroActiveDiffs = _positiveDiscrepancies(segmentDf[hasDiscrepancy & (activeCams == 0)])
+
+        return {
+            "cecosEvaluated": len(segmentDf),
+            "failedCameras48h": int(partialDiffs.sum()),
+            "discrepancyCecos": int(len(partialDiffs)),
+            "zeroActiveStores": int(len(zeroActiveDiffs)),
+            "zeroActiveCameras": int(zeroActiveDiffs.sum())
+        }
+
+    @staticmethod
     def getEmailMetrics48h(comparisonDf: pd.DataFrame, hoursInterval: int = 48) -> dict:
         # devCt: obtener conteos reales de ultimas 48h separados en tiendas y agentes
         telemetryQuery = """
@@ -269,76 +303,19 @@ class DailyAlertService:
                             "multiDvrCecos": int(multiDvrCecos)
                         }
 
-        storeCecos = 0
-        storeFailedCameras48h = 0
-        storeDiscrepancyCecos = 0
-        zeroActiveStores = 0
-        zeroActiveCameras = 0
-        agentCecos = 0
-        agentFailedCameras48h = 0
-        agentAffected48h = 0
-        agentOffline48h = 0
-
-        if not comparisonDf.empty:
+        if comparisonDf.empty:
+            storeCompDf = comparisonDf
+            agentCompDf = comparisonDf
+        else:
             isAgent = comparisonDf["tienda"].astype(str).str.lower().str.contains("agente", na=False)
             storeCompDf = comparisonDf[~isAgent]
             agentCompDf = comparisonDf[isAgent]
 
-            storeCecos = len(storeCompDf)
-            activeStoreCams = pd.to_numeric(storeCompDf["total de camaras activas"], errors="coerce").fillna(0)
-            hasStoreDiscrepancy = storeCompDf["discrepancias"].astype(str).str.startswith("Discrepancia")
-
-            # devCt: para la tarjeta de falla parcial considerar tiendas con camaras activas > 0
-            storeDiscDf = storeCompDf[hasStoreDiscrepancy & (activeStoreCams > 0)]
-            if not storeDiscDf.empty:
-                diffs = pd.to_numeric(
-                    storeDiscDf["discrepancias"].astype(str).str.extract(r"\((-?\d+)\)")[0],
-                    errors="coerce"
-                ).fillna(0).astype(int)
-                positiveDiffs = diffs[diffs > 0]
-                storeFailedCameras48h = int(positiveDiffs.sum())
-                storeDiscrepancyCecos = int(len(positiveDiffs))
-
-            # devCt: tiendas con discrepancia y 0 camaras activas (dvr sin reporte o sin grabacion)
-            storeZeroActiveDf = storeCompDf[hasStoreDiscrepancy & (activeStoreCams == 0)]
-            if not storeZeroActiveDf.empty:
-                zeroDiffs = pd.to_numeric(
-                    storeZeroActiveDf["discrepancias"].astype(str).str.extract(r"\((-?\d+)\)")[0],
-                    errors="coerce"
-                ).fillna(0).astype(int)
-                zeroPositiveDiffs = zeroDiffs[zeroDiffs > 0]
-                zeroActiveStores = int(len(zeroPositiveDiffs))
-                zeroActiveCameras = int(zeroPositiveDiffs.sum())
-
-            agentCecos = len(agentCompDf)
-            if agentCecos > 0:
-                inactiveCounts = pd.to_numeric(agentCompDf["total de camaras inactivas"], errors="coerce").fillna(0).astype(int)
-                portCounts = pd.to_numeric(agentCompDf["total de puertos"], errors="coerce").fillna(0).astype(int)
-                agentFailedCameras48h = int(inactiveCounts.sum())
-                agentAffected48h = int((inactiveCounts > 0).sum())
-                agentOffline48h = int((portCounts == 0).sum())
+        storeDiscMetrics = DailyAlertService._computeSegmentDiscrepancyMetrics(storeCompDf)
+        agentDiscMetrics = DailyAlertService._computeSegmentDiscrepancyMetrics(agentCompDf)
 
         return {
-            "tiendas": {
-                "cecosEvaluated": storeCecos,
-                "cecosWithReport48h": dbStats["TIENDAS"]["cecosWithReport48h"],
-                "uniqueDvrs48h": dbStats["TIENDAS"]["uniqueDvrs48h"],
-                "multiDvrCecos": dbStats["TIENDAS"]["multiDvrCecos"],
-                "uniqueCameras48h": dbStats["TIENDAS"]["uniqueCameras48h"],
-                "failedCameras48h": storeFailedCameras48h,
-                "discrepancyCecos": storeDiscrepancyCecos,
-                "zeroActiveStores": zeroActiveStores,
-                "zeroActiveCameras": zeroActiveCameras
-            },
-            "agentes": {
-                "cecosEvaluated": agentCecos,
-                "cecosWithReport48h": dbStats["AGENTES"]["cecosWithReport48h"],
-                "uniqueDvrs48h": dbStats["AGENTES"]["uniqueDvrs48h"],
-                "multiDvrCecos": dbStats["AGENTES"]["multiDvrCecos"],
-                "uniqueCameras48h": dbStats["AGENTES"]["uniqueCameras48h"],
-                "failedCameras48h": agentFailedCameras48h,
-                "affectedCecos48h": agentAffected48h,
-                "offlineCecos48h": agentOffline48h
-            }
+            "tiendas": {**dbStats["TIENDAS"], **storeDiscMetrics},
+            "agentes": {**dbStats["AGENTES"], **agentDiscMetrics}
         }
 
